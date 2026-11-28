@@ -1,2 +1,18 @@
-__pycache__/
+
+# توکن و اطلاعات حساس
 .env
+config.py
+*.token
+bot_token.txt
+
+# فایل‌های پایتون
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# دیتابیس و لاگ‌ها
+*.db
+*.sqlite3
+*.log
+logs/
