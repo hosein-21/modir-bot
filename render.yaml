@@ -1,12 +1,20 @@
 services:
-  - type: web
+  - type: worker
     name: modir-bot
     runtime: python
-    plan: free
+    plan: starter
     buildCommand: pip install -r requirements.txt
-    startCommand: python bot.py
+    startCommand: python main.py
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.3
       - key: BOT_TOKEN
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: TZ_NAME
+        value: Asia/Tehran
+      - key: TRIAL_DAYS
+        value: "3"
