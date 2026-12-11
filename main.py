@@ -5,6 +5,7 @@ python-telegram-bot v21+ و PostgreSQL (asyncpg)
 الزامی: BOT_TOKEN ، DATABASE_URL ، OWNER_ID
 تماس:   CONTACT_PHONE ، CONTACT_NAME ، SUPPORT_URL
 پرداخت: PLANS ، WALLET_USDT_TRC20 ، WALLET_TON ، WALLET_BTC ، USD_PAYMENT_INFO
+ریالی:  PLANS_IRR (روز:تومان) ، CARD_NUMBER ، CARD_HOLDER ، BANK_NAME
 سایر:   TRIAL_DAYS ، TZ_NAME
 """
 import html
@@ -78,6 +79,24 @@ def parse_plans() -> dict:
 
 PLANS = parse_plans()
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
+CARD_NUMBER = os.environ.get("CARD_NUMBER", "").strip()
+CARD_HOLDER = os.environ.get("CARD_HOLDER", "").strip()
+BANK_NAME = os.environ.get("BANK_NAME", "").strip()
+
+
+def parse_plans_irr() -> dict:
+    """PLANS_IRR=روز:تومان,...  مثلاً 30:250000,90:650000,365:2200000"""
+    out = {}
+    for part in os.environ.get("PLANS_IRR", "").split(","):
+        try:
+            d, p = part.split(":")
+            out[int(d)] = int(p.strip().translate(DIGITS).replace("_", ""))
+        except ValueError:
+            continue
+    return out
+
+
+PLANS_IRR = parse_plans_irr()
 
 DEFAULTS = {
     "lock_links": True,
@@ -549,9 +568,20 @@ def invoice_text(chat_id: int, days: int) -> str:
         "💳 صورت‌حساب",
         f"گروه: {chat_id}",
         f"مدت: {days} روز",
-        f"مبلغ: {html.escape(PLANS[days])} دلار",
+        f"مبلغ: {html.escape(PLANS[days])} دلار"
+        + (f" یا {PLANS_IRR[days]:,} تومان" if days in PLANS_IRR else ""),
         "",
     ]
+    if CARD_NUMBER:
+        lines.append("پرداخت ریالی (کارت به کارت):")
+        if days in PLANS_IRR:
+            lines.append(f"مبلغ: {PLANS_IRR[days]:,} تومان")
+        if BANK_NAME:
+            lines.append(f"بانک: {html.escape(BANK_NAME)}")
+        lines.append(f"شماره کارت:\n<code>{html.escape(CARD_NUMBER)}</code>")
+        if CARD_HOLDER:
+            lines.append(f"به نام: {html.escape(CARD_HOLDER)}")
+        lines.append("")
     if WALLETS:
         lines.append("پرداخت با ارز دیجیتال (روی آدرس بزنید تا کپی شود):")
         for label, addr in WALLETS:
@@ -559,11 +589,11 @@ def invoice_text(chat_id: int, days: int) -> str:
     if USD_INFO:
         lines.append("")
         lines.append(html.escape(USD_INFO))
-    if not WALLETS and not USD_INFO:
+    if not WALLETS and not USD_INFO and not CARD_NUMBER:
         lines.append("روش پرداخت هنوز تنظیم نشده؛ از /support پیام بدهید.")
     lines.append("")
     lines.append(
-        "بعد از پرداخت، شناسه‌ی تراکنش (TXID) یا عکس رسید را همین‌جا بفرستید "
+        "بعد از پرداخت، عکس رسید یا شناسه‌ی تراکنش (TXID) را همین‌جا بفرستید "
         "تا بررسی و اشتراک فعال شود. برای انصراف: /cancel"
     )
     return "\n".join(lines)
@@ -664,14 +694,14 @@ async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     rows = [
         [
             InlineKeyboardButton(
-                f"{d} روزه - {p} دلار",
+                f"{d} روزه - {p} دلار" + (f" / {PLANS_IRR[d]:,} تومان" if d in PLANS_IRR else ""),
                 url=f"https://t.me/{ctx.bot.username}?start=buy_{chat.id}_{d}",
             )
         ]
         for d, p in sorted(PLANS.items())
     ]
     await update.effective_message.reply_text(
-        "💳 خرید اشتراک (پرداخت با ارز دیجیتال یا دلار)\nپلن را انتخاب کنید:",
+        "💳 خرید اشتراک (ارز دیجیتال یا ریالی)\nپلن را انتخاب کنید:",
         reply_markup=InlineKeyboardMarkup(rows),
     )
 
@@ -774,7 +804,7 @@ async def on_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
             await to_owner(
                 ctx, msg, user,
-                f"💳 درخواست اشتراک\nگروه: <code>{cid}</code>\nمدت: {days} روز ({PLANS.get(days, '?')} دلار)",
+                f"💳 درخواست اشتراک\nگروه: <code>{cid}</code>\nمدت: {days} روز ({PLANS.get(days, '?')} دلار{f' / {PLANS_IRR[days]:,} تومان' if days in PLANS_IRR else ''})",
                 kb,
             )
             await msg.reply_text("✅ رسید دریافت شد. بعد از بررسی، اشتراک فعال و اطلاع داده می‌شود.")
