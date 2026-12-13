@@ -583,39 +583,39 @@ async def begin_support(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
-def invoice_text(chat_id: int, days: int) -> str:
+def invoice_text(chat_id: int, days: int, method: str = "") -> str:
+    """method: 'irr' (فقط تومان/کارت)، 'usd' (فقط دلار/ارز دیجیتال)، یا خالی (هر دو)."""
     price = irr_price(days)
-    lines = [
-        "💳 صورت‌حساب",
-        f"گروه: {chat_id}",
-        f"مدت: {days} روز",
-        (
-            f"مبلغ: {price:,} تومان (معادل {html.escape(PLANS[days])} دلار)"
-            if price
-            else f"مبلغ: {html.escape(PLANS[days])} دلار"
-        ),
-        "",
-    ]
-    if CARD_NUMBER:
-        lines.append("پرداخت ریالی (کارت به کارت):")
-        if price:
-            lines.append(f"مبلغ: {price:,} تومان")
+    if method == "irr" and not price:
+        method = ""
+    show_irr = method in ("", "irr") and price
+    show_usd = method in ("", "usd")
+    lines = ["💳 صورت‌حساب", f"گروه: {chat_id}", f"مدت: {days} روز", ""]
+
+    if show_irr and CARD_NUMBER:
+        lines.append("💵 پرداخت ریالی (کارت به کارت):")
+        lines.append(f"مبلغ: {price:,} تومان")
         if BANK_NAME:
             lines.append(f"بانک: {html.escape(BANK_NAME)}")
         lines.append(f"شماره کارت:\n<code>{html.escape(CARD_NUMBER)}</code>")
         if CARD_HOLDER:
             lines.append(f"به نام: {html.escape(CARD_HOLDER)}")
         lines.append("")
-    if WALLETS:
-        lines.append("پرداخت با ارز دیجیتال (روی آدرس بزنید تا کپی شود):")
-        for label, addr in WALLETS:
-            lines.append(f"{html.escape(label)}:\n<code>{html.escape(addr)}</code>")
-    if USD_INFO:
+
+    if show_usd and (WALLETS or USD_INFO):
+        lines.append("🪙 پرداخت با ارز دیجیتال:")
+        lines.append(f"مبلغ: {html.escape(PLANS[days])} دلار")
+        if WALLETS:
+            lines.append("(روی آدرس بزنید تا کپی شود)")
+            for label, addr in WALLETS:
+                lines.append(f"{html.escape(label)}:\n<code>{html.escape(addr)}</code>")
+        if USD_INFO:
+            lines.append(html.escape(USD_INFO))
         lines.append("")
-        lines.append(html.escape(USD_INFO))
-    if not WALLETS and not USD_INFO and not CARD_NUMBER:
+
+    if not (show_irr and CARD_NUMBER) and not (show_usd and (WALLETS or USD_INFO)):
         lines.append("روش پرداخت هنوز تنظیم نشده؛ از /support پیام بدهید.")
-    lines.append("")
+        lines.append("")
     lines.append(
         "بعد از پرداخت، عکس رسید یا شناسه‌ی تراکنش (TXID) را همین‌جا بفرستید "
         "تا بررسی و اشتراک فعال شود. برای انصراف: /cancel"
@@ -630,14 +630,14 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if arg == "support":
             await begin_support(update, ctx)
             return
-        m = re.fullmatch(r"buy_(-?\d+)_(\d+)", arg)
+        m = re.fullmatch(r"buy_(-?\d+)_(\d+)(?:_(irr|usd))?", arg)
         if m:
-            cid, days = int(m[1]), int(m[2])
+            cid, days, method = int(m[1]), int(m[2]), m[3] or ""
             if days not in PLANS:
                 await msg.reply_text("این پلن معتبر نیست. دوباره /buy بزنید.")
                 return
-            ctx.user_data["mode"] = {"type": "pay", "chat_id": cid, "days": days}
-            await msg.reply_text(invoice_text(cid, days), parse_mode=ParseMode.HTML)
+            ctx.user_data["mode"] = {"type": "pay", "chat_id": cid, "days": days, "method": method}
+            await msg.reply_text(invoice_text(cid, days, method), parse_mode=ParseMode.HTML)
             return
     await msg.reply_text(START_TEXT, reply_markup=main_menu(ctx.bot.username))
 
@@ -716,18 +716,16 @@ async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("پلن‌ها هنوز تنظیم نشده. از /support پیام بدهید.")
         return
     rows = []
+    base = f"https://t.me/{ctx.bot.username}?start=buy_{chat.id}_"
     for d, p in sorted(PLANS.items()):
         irr = irr_price(d)
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    (f"{d} روزه - {irr:,} تومان / {p} دلار" if irr else f"{d} روزه - {p} دلار"),
-                    url=f"https://t.me/{ctx.bot.username}?start=buy_{chat.id}_{d}",
-                )
-            ]
-        )
+        row = []
+        if irr:
+            row.append(InlineKeyboardButton(f"{d} روزه - {irr:,} تومان", url=f"{base}{d}_irr"))
+        row.append(InlineKeyboardButton(f"{d} روزه - {p} دلار", url=f"{base}{d}_usd"))
+        rows.append(row)
     await update.effective_message.reply_text(
-        "💳 خرید اشتراک (ارز دیجیتال یا ریالی)\nپلن را انتخاب کنید:",
+        "💳 خرید اشتراک\nتومان: پرداخت کارت به کارت | دلار: پرداخت با ارز دیجیتال\nپلن را انتخاب کنید:",
         reply_markup=InlineKeyboardMarkup(rows),
     )
 
@@ -820,7 +818,12 @@ async def on_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             cid, days = mode["chat_id"], mode["days"]
             irr = irr_price(days)
             usd = PLANS.get(days, "?")
-            price_txt = f"{irr:,} تومان / {usd} دلار" if irr else f"{usd} دلار"
+            if mode.get("method") == "irr" and irr:
+                price_txt = f"{irr:,} تومان (کارت به کارت)"
+            elif mode.get("method") == "usd":
+                price_txt = f"{usd} دلار (ارز دیجیتال)"
+            else:
+                price_txt = f"{irr:,} تومان / {usd} دلار" if irr else f"{usd} دلار"
             kb = InlineKeyboardMarkup(
                 [
                     [
