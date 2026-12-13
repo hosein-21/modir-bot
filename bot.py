@@ -9,6 +9,7 @@ python-telegram-bot v21+ و PostgreSQL (asyncpg)
         CARD_NUMBER ، CARD_HOLDER ، BANK_NAME
 سایر:   TRIAL_DAYS ، TZ_NAME
 """
+import asyncio
 import html
 import json
 import logging
@@ -788,6 +789,19 @@ async def on_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     # پاسخ مالک به پیام یک مشتری (ریپلای روی پیام ارسالی ربات)
     if user.id == OWNER_ID:
+        mode = ctx.user_data.get("mode")
+        if mode and mode.get("type") == "broadcast":
+            ctx.user_data["bc_msg"] = (msg.chat_id, msg.message_id)
+            ctx.user_data.pop("mode", None)
+            n = len(await all_groups(ctx))
+            kb = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton("✅ ارسال", callback_data="pn:bc"),
+                    InlineKeyboardButton("❌ لغو", callback_data="pn:c"),
+                ]]
+            )
+            await msg.reply_text(f"این پیام برای {n} گروه ارسال شود؟", reply_markup=kb)
+            return
         ref = msg.reply_to_message
         if not ref:
             return
@@ -1163,6 +1177,7 @@ async def moderate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if msg.sender_chat:  # ادمین ناشناس یا پست کانال
         return
     try:
+        await remember_title(ctx, chat)
         if await user_is_admin(chat, user.id):
             return
         s = await get_settings(ctx, chat.id)
@@ -1237,6 +1252,7 @@ async def on_added(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not joined:
         return
     await ensure_trial(ctx, chat.id)
+    await remember_title(ctx, chat)
     try:
         await chat.send_message(
             f"✅ مدیر فعال شد! {TRIAL_DAYS} روز همه‌ی قابلیت‌ها رایگان است.\n"
@@ -1248,6 +1264,212 @@ async def on_added(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("unhandled error", exc_info=ctx.error)
+
+
+# ───────────────────────── پنل مدیریت (فقط مالک) ─────────────────────────
+PAGE = 8
+PANEL_TEXT = "🛠 پنل مدیریت مدیر"
+
+
+def owner_only(fn):
+    @wraps(fn)
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        user = update.effective_user
+        if not OWNER_ID or not user or user.id != OWNER_ID:
+            if update.callback_query:
+                await update.callback_query.answer("فقط مالک ربات.", show_alert=True)
+            return
+        await fn(update, ctx)
+
+    return wrapper
+
+
+async def remember_title(ctx, chat):
+    """اسم گروه را برای نمایش در پنل ذخیره می‌کند."""
+    s = await get_settings(ctx, chat.id)
+    if chat.title and s.get("title") != chat.title:
+        s["title"] = chat.title
+        await save_settings(ctx, chat.id, s)
+
+
+async def all_groups(ctx):
+    rows = await ctx.bot_data["pool"].fetch(
+        "SELECT chat_id, data FROM modir_chats ORDER BY chat_id DESC"
+    )
+    return [(r["chat_id"], {**DEFAULTS, **json.loads(r["data"])}) for r in rows]
+
+
+def group_state(s: dict, now: datetime):
+    """(کد وضعیت، آیکون، توضیح)"""
+    if s.get("paid_until"):
+        p = datetime.fromisoformat(s["paid_until"])
+        if p > now:
+            return "paid", "🟢", f"پولی تا {p:%Y-%m-%d}"
+    until = premium_until(s)
+    if until and until > now:
+        return "trial", "🟡", f"آزمایشی تا {until:%Y-%m-%d}"
+    return "off", "🔴", "منقضی"
+
+
+def panel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📊 آمار", callback_data="pn:s"),
+                InlineKeyboardButton("📋 گروه‌ها", callback_data="pn:l:0"),
+            ],
+            [InlineKeyboardButton("📢 پیام همگانی", callback_data="pn:b")],
+        ]
+    )
+
+
+def back_kb(to: str = "pn:h") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data=to)]])
+
+
+async def group_detail(ctx, cid: int):
+    s = await get_settings(ctx, cid)
+    _, icon, label = group_state(s, now_utc())
+    title = html.escape(s.get("title") or "بدون نام")
+    lock = f"{s['lock_start']} تا {s['lock_end']}" if s.get("lock_start") else "خاموش"
+    text = (
+        f"📌 <b>{title}</b>\n"
+        f"شناسه: <code>{cid}</code>\n"
+        f"وضعیت: {icon} {label}\n"
+        f"قفل زمان‌دار: {lock}\n"
+        f"کلمات ممنوعه: {len(s.get('bad_words') or [])}"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"+{d} روز", callback_data=f"pn:a:{cid}:{d}")
+                for d in (30, 90, 365)
+            ],
+            [InlineKeyboardButton("❌ قطع اشتراک پولی", callback_data=f"pn:x:{cid}")],
+            [InlineKeyboardButton("🔙 لیست گروه‌ها", callback_data="pn:l:0")],
+        ]
+    )
+    return text, kb
+
+
+@owner_only
+async def cmd_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != ChatType.PRIVATE:
+        await update.effective_message.reply_text("پنل را در چت خصوصی با ربات باز کنید.")
+        return
+    await update.effective_message.reply_text(PANEL_TEXT, reply_markup=panel_kb())
+
+
+@owner_only
+async def on_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    p = q.data.split(":")
+    act = p[1]
+    now = now_utc()
+    try:
+        if act == "h":
+            await q.edit_message_text(PANEL_TEXT, reply_markup=panel_kb())
+
+        elif act == "s":
+            groups = await all_groups(ctx)
+            c = {"paid": 0, "trial": 0, "off": 0}
+            soon = 0
+            for _, s in groups:
+                c[group_state(s, now)[0]] += 1
+                u = premium_until(s)
+                if u and now < u <= now + timedelta(days=3):
+                    soon += 1
+            await q.edit_message_text(
+                "📊 آمار\n"
+                f"کل گروه‌ها: {len(groups)}\n"
+                f"🟢 اشتراک پولی فعال: {c['paid']}\n"
+                f"🟡 دوره‌ی آزمایشی: {c['trial']}\n"
+                f"🔴 منقضی: {c['off']}\n"
+                f"⏳ تا ۳ روز دیگر تمام می‌شود: {soon}",
+                reply_markup=back_kb(),
+            )
+
+        elif act == "l":
+            page = int(p[2])
+            groups = await all_groups(ctx)
+            chunk = groups[page * PAGE : (page + 1) * PAGE]
+            rows = []
+            for cid, s in chunk:
+                icon = group_state(s, now)[1]
+                name = (s.get("title") or str(cid))[:30]
+                rows.append([InlineKeyboardButton(f"{icon} {name}", callback_data=f"pn:g:{cid}")])
+            nav = []
+            if page > 0:
+                nav.append(InlineKeyboardButton("◀️ قبلی", callback_data=f"pn:l:{page - 1}"))
+            if (page + 1) * PAGE < len(groups):
+                nav.append(InlineKeyboardButton("بعدی ▶️", callback_data=f"pn:l:{page + 1}"))
+            if nav:
+                rows.append(nav)
+            rows.append([InlineKeyboardButton("🔙 پنل", callback_data="pn:h")])
+            head = f"📋 گروه‌ها ({len(groups)})" if groups else "هنوز گروهی ثبت نشده."
+            await q.edit_message_text(head, reply_markup=InlineKeyboardMarkup(rows))
+
+        elif act == "g":
+            text, kb = await group_detail(ctx, int(p[2]))
+            await q.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+        elif act == "a":
+            cid, days = int(p[2]), int(p[3])
+            until = await activate(ctx, cid, days)
+            try:
+                await ctx.bot.send_message(
+                    cid, f"✅ اشتراک این گروه تا {until:%Y-%m-%d} فعال شد. ممنون از حمایت شما!"
+                )
+            except TelegramError:
+                pass
+            text, kb = await group_detail(ctx, cid)
+            await q.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            await q.answer(f"{days} روز اضافه شد")
+            return
+
+        elif act == "x":
+            cid = int(p[2])
+            s = await get_settings(ctx, cid)
+            s["paid_until"] = None
+            s["reminded"] = None
+            await save_settings(ctx, cid, s)
+            text, kb = await group_detail(ctx, cid)
+            await q.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            await q.answer("اشتراک پولی قطع شد")
+            return
+
+        elif act == "b":
+            ctx.user_data["mode"] = {"type": "broadcast"}
+            await q.edit_message_text(
+                "📢 پیام همگانی\nمتن (یا عکس) را همین‌جا بفرستید تا برای همه‌ی گروه‌ها ارسال شود.",
+                reply_markup=back_kb("pn:c"),
+            )
+
+        elif act == "c":
+            ctx.user_data.pop("mode", None)
+            ctx.user_data.pop("bc_msg", None)
+            await q.edit_message_text(PANEL_TEXT, reply_markup=panel_kb())
+
+        elif act == "bc":
+            src = ctx.user_data.pop("bc_msg", None)
+            if not src:
+                await q.answer("پیامی ثبت نشده.", show_alert=True)
+                return
+            await q.edit_message_text("⏳ در حال ارسال...")
+            ok = bad = 0
+            for cid, _ in await all_groups(ctx):
+                try:
+                    await ctx.bot.copy_message(cid, src[0], src[1])
+                    ok += 1
+                except TelegramError:
+                    bad += 1
+                await asyncio.sleep(0.1)
+            await q.edit_message_text(
+                f"✅ ارسال شد: {ok}\n❌ ناموفق: {bad}", reply_markup=back_kb()
+            )
+    except TelegramError as e:
+        log.warning("panel error: %s", e)
+    await q.answer()
 
 
 # ───────────────────────── اجرا ─────────────────────────
@@ -1269,13 +1491,14 @@ def main():
         ("unwarn", cmd_unwarn), ("ban", cmd_ban), ("unban", cmd_unban),
         ("mute", cmd_mute), ("unmute", cmd_unmute), ("del", cmd_del),
         ("pin", cmd_pin), ("unpin", cmd_unpin), ("addword", cmd_addword),
-        ("delword", cmd_delword), ("words", cmd_words),
+        ("delword", cmd_delword), ("words", cmd_words), ("panel", cmd_panel),
     ]
     for name, fn in commands:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_menu, pattern=r"^m:"))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^[tw]:"))
     app.add_handler(CallbackQueryHandler(on_payment_cb, pattern=r"^(ap|rj):"))
+    app.add_handler(CallbackQueryHandler(on_panel, pattern=r"^pn:"))
     app.add_handler(ChatMemberHandler(on_added, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private)
