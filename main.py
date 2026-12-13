@@ -43,6 +43,8 @@ from telegram.ext import (
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
+# httpx logs full request URLs at INFO, which include the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("modir")
 
 GROUP_TYPES = (ChatType.GROUP, ChatType.SUPERGROUP)
