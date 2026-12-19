@@ -1,3 +1,4 @@
 python-telegram-bot[job-queue]>=21.7
 asyncpg>=0.30
+aiohttp>=3.9
 
