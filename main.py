@@ -1,11 +1,12 @@
 """
-Modir - ربات مدیریت گروه تلگرام (اشتراکی، با دوره‌ی آزمایشی)
-python-telegram-bot v21+ و PostgreSQL (asyncpg)
+Modir + Nobtik - ربات مدیریت گروه تلگرام + سیستم رزرو نوبت (اشتراکی، با دوره‌ی آزمایشی)
+python-telegram-bot v21+ و PostgreSQL (asyncpg) و aiohttp
 
 الزامی: BOT_TOKEN ، DATABASE_URL ، OWNER_ID
 تماس:   CONTACT_PHONE ، CONTACT_NAME ، SUPPORT_URL
 پرداخت: PLANS ، WALLET_USDT_TRC20 ، WALLET_TON ، WALLET_BTC ، USD_PAYMENT_INFO
 ریالی:  PLANS_IRR (روز:تومان) ، CARD_NUMBER ، CARD_HOLDER ، BANK_NAME
+نوبتیک: NOBTIK_PORT ، NOBTIK_BASE_URL ، KAVENEGAR_API_KEY ، KAVENEGAR_SENDER
 سایر:   TRIAL_DAYS ، TZ_NAME
 """
 import html
@@ -17,9 +18,12 @@ import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import asyncpg
+from aiohttp import web as aio_web
 from telegram import (
     BotCommand,
     ChatPermissions,
@@ -43,7 +47,6 @@ from telegram.ext import (
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
-# httpx logs full request URLs at INFO, which include the bot token.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("modir")
 
@@ -56,6 +59,13 @@ CONTACT_PHONE = os.environ.get("CONTACT_PHONE", "").strip()
 CONTACT_NAME = os.environ.get("CONTACT_NAME", "پشتیبانی مدیر")
 SUPPORT_URL = os.environ.get("SUPPORT_URL", "").strip()
 USD_INFO = os.environ.get("USD_PAYMENT_INFO", "").strip()
+
+# --- Nobtik config ---
+NOBTIK_PORT = int(os.environ.get("NOBTIK_PORT", "8080") or 8080)
+NOBTIK_BASE_URL = os.environ.get("NOBTIK_BASE_URL", f"http://127.0.0.1:{NOBTIK_PORT}").rstrip("/")
+KAVENEGAR_API_KEY = os.environ.get("KAVENEGAR_API_KEY", "").strip()
+KAVENEGAR_SENDER = os.environ.get("KAVENEGAR_SENDER", "").strip()
+
 WALLETS = [
     (label, os.environ[key].strip())
     for label, key in (
@@ -68,7 +78,6 @@ WALLETS = [
 
 
 def parse_plans() -> dict:
-    """PLANS=روز:دلار,روز:دلار  مثلاً 30:5,90:13,365:45"""
     out = {}
     for part in os.environ.get("PLANS", "30:5,90:13,365:45").split(","):
         try:
@@ -87,7 +96,6 @@ BANK_NAME = os.environ.get("BANK_NAME", "").strip()
 
 
 def parse_plans_irr() -> dict:
-    """PLANS_IRR=روز:تومان,...  مثلاً 30:250000,90:650000,365:2200000"""
     out = {}
     for part in os.environ.get("PLANS_IRR", "").split(","):
         try:
@@ -110,11 +118,9 @@ DEFAULTS = {
     "welcome_text": "👋 {name} به گروه «{title}» خوش آمدید!\nلطفاً قوانین را با /rules بخوانید.",
     "max_warns": 3,
     "rules": "قوانین هنوز تنظیم نشده است. ادمین‌ها با /setrules آن را بنویسند.",
-    # اشتراک
     "trial_start": None,
     "paid_until": None,
     "reminded": None,
-    # قفل گروه
     "lock_start": None,
     "lock_end": None,
     "locked": False,
@@ -132,12 +138,12 @@ TOGGLES = {
 }
 
 LINK_RE = re.compile(r"(https?://|www\.|t\.me/|telegram\.me/)", re.I)
-FLOOD_MESSAGES = 7  # تعداد پیام
-FLOOD_SECONDS = 10  # در این بازه
-FLOOD_MUTE_MIN = 5  # مدت سکوت
+FLOOD_MESSAGES = 7
+FLOOD_SECONDS = 10
+FLOOD_MUTE_MIN = 5
 
 flood = defaultdict(deque)
-_admin_cache: dict = {}  # (chat_id, user_id) -> (زمان، ادمین بودن)
+_admin_cache: dict = {}
 
 
 # ───────────────────────── دیتابیس ─────────────────────────
@@ -159,10 +165,41 @@ async def init_db(app: Application):
             owner_msg_id BIGINT PRIMARY KEY,
             user_id BIGINT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS nobtik_settings (
+            chat_id BIGINT PRIMARY KEY,
+            slug TEXT UNIQUE NOT NULL,
+            sms_credit INT NOT NULL DEFAULT 50,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS nobtik_services (
+            id SERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            name TEXT NOT NULL,
+            duration_min INT NOT NULL DEFAULT 30,
+            price INT NOT NULL DEFAULT 0,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE
+        );
+        CREATE TABLE IF NOT EXISTS nobtik_appointments (
+            id SERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            service_id INT REFERENCES nobtik_services(id) ON DELETE CASCADE,
+            customer_name TEXT NOT NULL,
+            customer_phone TEXT NOT NULL,
+            start_at TIMESTAMPTZ NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reminder_24h_sent BOOLEAN NOT NULL DEFAULT FALSE,
+            reminder_2h_sent BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
         """
     )
     app.bot_data["pool"] = pool
     app.bot_data["cache"] = {}
+    app.bot_data["nobtik_web"] = None
+
+    # راه‌اندازی وب‌سرور نوبتیک
+    await start_nobtik_web(app)
+
     await app.bot.set_my_commands(
         [
             BotCommand("help", "راهنما و لیست دستورات"),
@@ -189,16 +226,28 @@ async def init_db(app: Application):
             BotCommand("addword", "افزودن کلمه ممنوعه"),
             BotCommand("delword", "حذف کلمه ممنوعه"),
             BotCommand("words", "لیست کلمات ممنوعه"),
+            # Nobtik
+            BotCommand("nobtik", "فعال‌سازی نوبتیک و تعیین اسلاگ (ادمین‌ها)"),
+            BotCommand("nobtik_link", "دریافت لینک رزرو نوبت"),
+            BotCommand("addservice", "افزودن خدمت: /addservice نام | دقیقه | قیمت"),
+            BotCommand("services", "لیست خدمات نوبتیک"),
+            BotCommand("delservice", "حذف خدمت: /delservice شماره"),
+            BotCommand("today", "نوبت‌های امروز (ادمین‌ها)"),
+            BotCommand("tomorrow", "نوبت‌های فردا (ادمین‌ها)"),
         ]
     )
     if app.job_queue:
         app.job_queue.run_repeating(expiry_job, interval=6 * 3600, first=60)
         app.job_queue.run_repeating(lock_job, interval=60, first=20)
+        app.job_queue.run_repeating(nobtik_reminder_job, interval=15 * 60, first=30)
     else:
-        log.warning("job-queue نصب نیست؛ قفل زمان‌دار و یادآوری اشتراک کار نمی‌کند.")
+        log.warning("job-queue نصب نیست؛ قفل زمان‌دار و یادآوری اشتراک و نوبت کار نمی‌کند.")
 
 
 async def close_db(app: Application):
+    web_runner = app.bot_data.get("nobtik_web")
+    if web_runner:
+        await web_runner.cleanup()
     await app.bot_data["pool"].close()
 
 
@@ -250,7 +299,6 @@ def now_utc() -> datetime:
 
 
 async def ensure_trial(ctx, chat_id: int) -> dict:
-    """اولین بار که گروه از ربات استفاده کند، دوره‌ی آزمایشی شروع می‌شود."""
     s = await get_settings(ctx, chat_id)
     if not s.get("trial_start") and not s.get("paid_until"):
         s["trial_start"] = now_utc().isoformat()
@@ -269,6 +317,13 @@ def premium_until(s: dict):
 
 async def is_premium(ctx, chat_id: int) -> bool:
     s = await ensure_trial(ctx, chat_id)
+    until = premium_until(s)
+    return bool(until and until > now_utc())
+
+
+async def is_premium_pool(pool, chat_id: int) -> bool:
+    raw = await pool.fetchval("SELECT data FROM modir_chats WHERE chat_id=$1", chat_id)
+    s = {**DEFAULTS, **(json.loads(raw) if raw else {})}
     until = premium_until(s)
     return bool(until and until > now_utc())
 
@@ -293,8 +348,6 @@ def lock_text() -> str:
 
 
 def premium_only(fn):
-    """قابلیت ویژه: فقط وقتی دوره‌ی آزمایشی یا اشتراک فعال است."""
-
     @wraps(fn)
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not await is_premium(ctx, update.effective_chat.id):
@@ -306,7 +359,6 @@ def premium_only(fn):
 
 
 async def expiry_job(ctx: ContextTypes.DEFAULT_TYPE):
-    """یادآوری ۲۴ ساعت قبل از پایان اشتراک + پاکسازی حافظه‌ی ضد اسپم."""
     now = now_utc()
     rows = await ctx.bot_data["pool"].fetch("SELECT chat_id, data FROM modir_chats")
     for r in rows:
@@ -325,7 +377,7 @@ async def expiry_job(ctx: ContextTypes.DEFAULT_TYPE):
                 "⏳ اشتراک یا دوره‌ی آزمایشی این گروه کمتر از ۲۴ ساعت دیگر تمام می‌شود.\n"
                 "وضعیت: /status ، تمدید: /buy",
             )
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning("expiry reminder failed for %s: %s", r["chat_id"], e)
     mono = time.monotonic()
     for k in [k for k, v in flood.items() if not v or mono - v[-1] > 60]:
@@ -355,7 +407,6 @@ def in_window(now: datetime, a: str, b: str) -> bool:
 
 
 def window_key(now: datetime, a: str, b: str) -> str:
-    """شناسه‌ی همان بازه‌ی قفل (برای پنجره‌ی شبانه مثل ۲۳:۰۰ تا ۰۷:۰۰)."""
     d = now.date()
     if to_min(a) > to_min(b) and now.hour * 60 + now.minute < to_min(b):
         d -= timedelta(days=1)
@@ -439,7 +490,6 @@ async def user_is_admin(chat, user_id: int) -> bool:
 
 async def is_admin(update: Update) -> bool:
     msg, chat = update.effective_message, update.effective_chat
-    # ادمین ناشناس: پیام از طرف خود گروه ارسال می‌شود
     if msg and msg.sender_chat and msg.sender_chat.id == chat.id:
         return True
     user = update.effective_user
@@ -447,8 +497,6 @@ async def is_admin(update: Update) -> bool:
 
 
 def group_admin(fn):
-    """فقط داخل گروه و فقط برای ادمین‌ها."""
-
     @wraps(fn)
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         msg, chat = update.effective_message, update.effective_chat
@@ -504,13 +552,21 @@ async def apply_warn(ctx, chat, user, reason: str) -> str:
 HELP_TEXT = (
     "🆓 رایگان: قفل لینک، خوش‌آمدگویی، /rules ، /del ، /pin\n"
     "⭐ ویژه (دوره‌ی آزمایشی یا اشتراک): اخطار و بن و سکوت، تنظیمات، فیلتر کلمات، "
-    "ضد اسپم، قفل فوروارد، قفل گروه\n\n"
+    "ضد اسپم، قفل فوروارد، قفل گروه، سیستم نوبتیک\n\n"
     "دستورات ریپلای (ادمین‌ها):\n"
     "/warn /unwarn /ban /unban /mute /unmute /del /pin /unpin\n\n"
     "قفل گروه (ادمین‌ها):\n"
     "/lock و /unlock - قفل و باز کردن فوری\n"
     "/lockschedule 23:00 07:00 - هر شب قفل و صبح باز\n"
     "/lockschedule off - خاموش کردن قفل زمان‌دار\n\n"
+    "نوبتیک (رزرو نوبت):\n"
+    "/nobtik اسلاگ - فعال‌سازی گروه (مثلاً /nobtik salon-sara)\n"
+    "/nobtik_link - لینک رزرو مشتری\n"
+    "/addservice نام | دقیقه | قیمت - افزودن خدمت\n"
+    "/services - لیست خدمات\n"
+    "/delservice شماره - حذف خدمت\n"
+    "/today - نوبت‌های امروز\n"
+    "/tomorrow - نوبت‌های فردا\n\n"
     "تنظیمات (ادمین‌ها):\n"
     "/settings ، /setrules متن ، /setwelcome متن ({name} و {title})\n"
     "/addword کلمه ، /delword کلمه ، /words\n\n"
@@ -519,7 +575,7 @@ HELP_TEXT = (
 )
 
 START_TEXT = (
-    "سلام! من ربات مدیریت گروه هستم 👋\n"
+    "سلام! من ربات مدیریت گروه + نوبت‌دهی (نوبتیک) هستم 👋\n"
     f"مرا به گروه اضافه کنید و ادمین کنید. {TRIAL_DAYS} روز اول همه‌ی قابلیت‌ها رایگان است."
 )
 
@@ -709,7 +765,6 @@ async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_activate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """فقط مالک: /activate شناسه_گروه روز  یا داخل گروه: /activate روز"""
     user, chat, msg = update.effective_user, update.effective_chat, update.effective_message
     if not OWNER_ID or not user or user.id != OWNER_ID:
         return
@@ -764,7 +819,6 @@ async def on_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, user = update.effective_message, update.effective_user
     if not user:
         return
-    # پاسخ مالک به پیام یک مشتری (ریپلای روی پیام ارسالی ربات)
     if user.id == OWNER_ID:
         ref = msg.reply_to_message
         if not ref:
@@ -1129,7 +1183,7 @@ async def moderate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
     if not msg or not user or chat.type not in GROUP_TYPES:
         return
-    if msg.sender_chat:  # ادمین ناشناس یا پست کانال
+    if msg.sender_chat:
         return
     try:
         if await user_is_admin(chat, user.id):
@@ -1141,7 +1195,6 @@ async def moderate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await msg.delete()
             return
 
-        # قفل لینک رایگان است
         if s["lock_links"] and has_link(msg):
             await msg.delete()
             text = await apply_warn(ctx, chat, user, "ارسال لینک")
@@ -1193,7 +1246,6 @@ async def on_new_members(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_added(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """وقتی ربات به یک گروه اضافه می‌شود، دوره‌ی آزمایشی شروع می‌شود."""
     cm = update.my_chat_member
     chat = cm.chat
     if chat.type not in GROUP_TYPES:
@@ -1219,6 +1271,476 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("unhandled error", exc_info=ctx.error)
 
 
+# ═══════════════════════════════════════════════════════════
+#                     ماژول نوبتیک (Nobtik)
+# ═══════════════════════════════════════════════════════════
+
+def nobtik_slots(booked: set, base_date: datetime) -> list:
+    """تولید اسلات‌های ۳۰ دقیقه‌ای بین ۰۹:۰۰ تا ۱۸:۰۰ برای یک روز."""
+    out = []
+    cur = base_date.replace(hour=9, minute=0, second=0, microsecond=0)
+    end = base_date.replace(hour=18, minute=0, second=0, microsecond=0)
+    while cur < end:
+        if cur not in booked:
+            out.append(cur.strftime("%Y-%m-%d %H:%M"))
+        cur += timedelta(minutes=30)
+    return out
+
+
+def nobtik_booking_html(slug: str, services: list, slots: list) -> str:
+    opts = "".join(
+        f'<option value="{s["id"]}">{html.escape(s["name"])} ({s["duration_min"]} دقیقه'
+        + (f' - {s["price"]:,} تومان)' if s["price"] else ")")
+        + "</option>"
+        for s in services
+    )
+    slot_opts = "".join(f'<option value="{x}">{x}</option>' for x in slots)
+    return f"""<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>رزرو نوبت</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-white min-h-screen flex items-center justify-center p-4">
+  <div class="w-full max-w-md bg-gray-900 border border-yellow-600/40 rounded-2xl p-6 shadow-xl">
+    <h1 class="text-2xl font-bold text-yellow-400 text-center mb-1">نوبتیک</h1>
+    <p class="text-center text-gray-400 mb-6">رزرو آنلاین نوبت</p>
+    <form method="POST" action="/b/{slug}/book" class="space-y-4">
+      <div>
+        <label class="block text-sm mb-1">خدمت</label>
+        <select name="service_id" required class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700">{opts}</select>
+      </div>
+      <div>
+        <label class="block text-sm mb-1">زمان</label>
+        <select name="start_at" required class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700">{slot_opts}</select>
+      </div>
+      <div>
+        <label class="block text-sm mb-1">نام و نام خانوادگی</label>
+        <input name="name" required class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700" placeholder="مثلاً سارا احمدی">
+      </div>
+      <div>
+        <label class="block text-sm mb-1">شماره موبایل</label>
+        <input name="phone" required pattern="09[0-9]{{9}}" class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700" placeholder="09123456789">
+      </div>
+      <button type="submit" class="w-full py-3 rounded-xl bg-yellow-500 hover:bg-yellow-400 text-black font-bold">ثبت نوبت</button>
+    </form>
+  </div>
+</body>
+</html>"""
+
+
+def nobtik_result_html(ok: bool, msg: str) -> str:
+    color = "text-green-400" if ok else "text-red-400"
+    return f"""<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>نتیجه</title><script src="https://cdn.tailwindcss.com"></script></head>
+<body class="bg-gray-950 text-white min-h-screen flex items-center justify-center p-6">
+  <div class="max-w-md text-center bg-gray-900 p-6 rounded-2xl border border-yellow-600/30">
+    <h2 class="text-xl font-bold {color} mb-3">{html.escape(msg)}</h2>
+    <p class="text-gray-400 text-sm">می‌توانید این صفحه را ببندید.</p>
+  </div>
+</body>
+</html>"""
+
+
+async def nobtik_handle_page(request: aio_web.Request):
+    slug = request.match_info["slug"]
+    pool = request.app["pool"]
+    row = await pool.fetchrow("SELECT chat_id FROM nobtik_settings WHERE slug=$1", slug)
+    if not row:
+        return aio_web.Response(text="لینک رزرو معتبر نیست.", status=404)
+    chat_id = row["chat_id"]
+    services = await pool.fetch(
+        "SELECT id, name, duration_min, price FROM nobtik_services WHERE chat_id=$1 AND is_active=TRUE ORDER BY id",
+        chat_id,
+    )
+    if not services:
+        return aio_web.Response(text="هنوز خدمتی برای این کسب‌وکار ثبت نشده است.", status=404)
+
+    # اسلات‌های فردا
+    tomorrow = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    end_day = tomorrow + timedelta(days=1)
+    booked_rows = await pool.fetch(
+        "SELECT start_at FROM nobtik_appointments WHERE chat_id=$1 AND status IN ('pending','confirmed') "
+        "AND start_at >= $2 AND start_at < $3",
+        chat_id, tomorrow, end_day,
+    )
+    booked = {r["start_at"].astimezone(TZ).replace(second=0, microsecond=0) for r in booked_rows}
+    slots = nobtik_slots(booked, tomorrow)
+    if not slots:
+        slots = nobtik_slots(set(), tomorrow + timedelta(days=1))
+
+    return aio_web.Response(
+        text=nobtik_booking_html(slug, [dict(s) for s in services], slots),
+        content_type="text/html",
+    )
+
+
+async def nobtik_handle_book(request: aio_web.Request):
+    slug = request.match_info["slug"]
+    pool = request.app["pool"]
+    bot = request.app["bot"]
+    row = await pool.fetchrow(
+        "SELECT chat_id, sms_credit FROM nobtik_settings WHERE slug=$1", slug
+    )
+    if not row:
+        return aio_web.Response(text="لینک معتبر نیست.", status=404)
+    chat_id = row["chat_id"]
+
+    if not await is_premium_pool(pool, chat_id):
+        return aio_web.Response(text="اشتراک این کسب‌وکار فعال نیست.", status=403)
+
+    data = await request.post()
+    try:
+        service_id = int(data["service_id"])
+        name = str(data["name"]).strip()[:80]
+        phone = str(data["phone"]).strip()
+        start_str = str(data["start_at"]).strip()
+    except (KeyError, ValueError):
+        return aio_web.Response(text="داده‌های فرم نامعتبر است.", status=400)
+
+    if not re.fullmatch(r"09\d{9}", phone) or not name:
+        return aio_web.Response(
+            text=nobtik_result_html(False, "شماره موبایل یا نام نامعتبر است."),
+            content_type="text/html",
+        )
+
+    try:
+        start_at = datetime.strptime(start_str, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+    except ValueError:
+        return aio_web.Response(text="زمان نامعتبر است.", status=400)
+
+    svc = await pool.fetchrow(
+        "SELECT id, name, duration_min, price FROM nobtik_services WHERE id=$1 AND chat_id=$2 AND is_active=TRUE",
+        service_id, chat_id,
+    )
+    if not svc:
+        return aio_web.Response(text="خدمت انتخاب‌شده معتبر نیست.", status=400)
+
+    # جلوگیری از رزرو تکراری
+    conflict = await pool.fetchval(
+        "SELECT 1 FROM nobtik_appointments WHERE chat_id=$1 AND start_at=$2 AND status IN ('pending','confirmed')",
+        chat_id, start_at,
+    )
+    if conflict:
+        return aio_web.Response(
+            text=nobtik_result_html(False, "این زمان قبلاً رزرو شده است. زمان دیگری انتخاب کنید."),
+            content_type="text/html",
+        )
+
+    appt_id = await pool.fetchval(
+        """
+        INSERT INTO nobtik_appointments (chat_id, service_id, customer_name, customer_phone, start_at)
+        VALUES ($1, $2, $3, $4, $5) RETURNING id
+        """,
+        chat_id, service_id, name, phone, start_at,
+    )
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ تایید", callback_data=f"nb:confirm:{appt_id}"),
+                InlineKeyboardButton("❌ لغو", callback_data=f"nb:cancel:{appt_id}"),
+            ]
+        ]
+    )
+    text = (
+        "🔔 <b>نوبت جدید در نوبتیک</b>\n\n"
+        f"👤 مشتری: {html.escape(name)}\n"
+        f"📞 موبایل: <code>{html.escape(phone)}</code>\n"
+        f"💅 خدمت: {html.escape(svc['name'])} ({svc['duration_min']} دقیقه)\n"
+        f"🕒 زمان: {start_at:%Y-%m-%d %H:%M}\n"
+        f"🆔 کد نوبت: #{appt_id}"
+    )
+    try:
+        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramError as e:
+        log.warning("nobtik notify failed in %s: %s", chat_id, e)
+
+    return aio_web.Response(
+        text=nobtik_result_html(True, f"نوبت شما ثبت شد و در انتظار تایید است. کد پیگیری: #{appt_id}"),
+        content_type="text/html",
+    )
+
+
+async def start_nobtik_web(app: Application):
+    web_app = aio_web.Application()
+    web_app["pool"] = app.bot_data["pool"]
+    web_app["bot"] = app.bot
+    web_app.router.add_get("/b/{slug}", nobtik_handle_page)
+    web_app.router.add_post("/b/{slug}/book", nobtik_handle_book)
+
+    runner = aio_web.AppRunner(web_app)
+    await runner.setup()
+    site = aio_web.TCPSite(runner, "0.0.0.0", NOBTIK_PORT)
+    await site.start()
+    app.bot_data["nobtik_web"] = runner
+    log.info("Nobtik web server started on port %s", NOBTIK_PORT)
+
+
+def send_kavenegar_sms(phone: str, message: str) -> bool:
+    # این تابع در jobqueue به‌صورت async اجرا می‌شود؛ اینجا از aiohttp استفاده می‌کنیم.
+    return True
+
+
+async def async_send_sms(phone: str, message: str) -> bool:
+    if not KAVENEGAR_API_KEY:
+        log.info("[Nobtik SMS-Mock] %s -> %s", phone, message)
+        return True
+    url = f"https://api.kavenegar.com/v1/{KAVENEGAR_API_KEY}/sms/send.json"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as sess:
+            async with sess.post(url, data={"receptor": phone, "sender": KAVENEGAR_SENDER, "message": message}) as resp:
+                return resp.status == 200
+    except Exception as e:
+        log.warning("kavenegar error: %s", e)
+        return False
+
+
+async def nobtik_reminder_job(ctx: ContextTypes.DEFAULT_TYPE):
+    """یادآوری ۲۴ ساعته و ۲ ساعته نوبت‌های تاییدشده."""
+    pool = ctx.bot_data["pool"]
+    now = datetime.now(TZ)
+
+    for hours_before, flag in ((24, "reminder_24h_sent"), (2, "reminder_2h_sent")):
+        rows = await pool.fetch(
+            f"""
+            SELECT a.id, a.chat_id, a.customer_name, a.customer_phone, a.start_at,
+                   s.name AS service_name, n.sms_credit
+            FROM nobtik_appointments a
+            JOIN nobtik_services s ON s.id = a.service_id
+            JOIN nobtik_settings n ON n.chat_id = a.chat_id
+            WHERE a.status = 'confirmed' AND a.{flag} = FALSE
+              AND a.start_at BETWEEN $1 AND $2
+            """,
+            now + timedelta(hours=hours_before, minutes=-15),
+            now + timedelta(hours=hours_before, minutes=15),
+        )
+        for r in rows:
+            if not await is_premium_pool(pool, r["chat_id"]):
+                continue
+            if r["sms_credit"] <= 0:
+                continue
+            local_time = r["start_at"].astimezone(TZ)
+            msg = (
+                f"{r['customer_name']} عزیز، یادآوری نوبت «{r['service_name']}» "
+                f"امروز ساعت {local_time:%H:%M} است."
+            )
+            if await async_send_sms(r["customer_phone"], msg):
+                await pool.execute(
+                    f"UPDATE nobtik_appointments SET {flag}=TRUE WHERE id=$1", r["id"]
+                )
+                await pool.execute(
+                    "UPDATE nobtik_settings SET sms_credit=GREATEST(sms_credit-1,0) WHERE chat_id=$1",
+                    r["chat_id"],
+                )
+                try:
+                    await ctx.bot.send_message(
+                        r["chat_id"],
+                        f"📩 پیامک یادآوری برای نوبت #{r['id']} ({r['customer_name']} ساعت {local_time:%H:%M}) ارسال شد.",
+                    )
+                except TelegramError:
+                    pass
+
+
+@group_admin
+@premium_only
+async def cmd_nobtik(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if not ctx.args:
+        await msg.reply_text("اسلاگ را وارد کنید. مثال:\n/nobtik salon-sara")
+        return
+    slug = re.sub(r"[^a-zA-Z0-9_-]", "", ctx.args[0]).lower()
+    if len(slug) < 2:
+        await msg.reply_text("اسلاگ باید حداقل ۲ حرف انگلیسی/عدد باشد (a-z, 0-9, -, _).")
+        return
+    pool = ctx.bot_data["pool"]
+    exists = await pool.fetchval(
+        "SELECT chat_id FROM nobtik_settings WHERE slug=$1 AND chat_id<>$2", slug, chat.id
+    )
+    if exists:
+        await msg.reply_text("این اسلاگ قبلاً برای گروه دیگری ثبت شده است. اسلاگ دیگری انتخاب کنید.")
+        return
+    await pool.execute(
+        """
+        INSERT INTO nobtik_settings (chat_id, slug) VALUES ($1, $2)
+        ON CONFLICT (chat_id) DO UPDATE SET slug = EXCLUDED.slug
+        """,
+        chat.id, slug,
+    )
+    link = f"{NOBTIK_BASE_URL}/b/{slug}"
+    await msg.reply_text(
+        f"✅ نوبتیک برای این گروه فعال شد.\nلینک رزرو مشتری:\n{link}\n\n"
+        "برای افزودن خدمت: /addservice نام | دقیقه | قیمت"
+    )
+
+
+@group_admin
+@premium_only
+async def cmd_nobtik_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    row = await ctx.bot_data["pool"].fetchrow(
+        "SELECT slug, sms_credit FROM nobtik_settings WHERE chat_id=$1", chat.id
+    )
+    if not row:
+        await update.effective_message.reply_text("ابتدا با /nobtik اسلاگ تعیین کنید.")
+        return
+    await update.effective_message.reply_text(
+        f"🔗 لینک رزرو:\n{NOBTIK_BASE_URL}/b/{row['slug']}\n\n📩 اعتبار پیامک باقی‌مانده: {row['sms_credit']}"
+    )
+
+
+@group_admin
+@premium_only
+async def cmd_addservice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    row = await ctx.bot_data["pool"].fetchrow(
+        "SELECT slug FROM nobtik_settings WHERE chat_id=$1", chat.id
+    )
+    if not row:
+        await msg.reply_text("ابتدا با /nobtik اسلاگ را تنظیم کنید.")
+        return
+    raw = (msg.text or "").split(None, 1)
+    body = raw[1] if len(raw) > 1 else ""
+    parts = [p.strip() for p in body.split("|")]
+    if len(parts) < 3 or not parts[0]:
+        await msg.reply_text("مثال:\n/addservice کاشت ناخن | 45 | 500000")
+        return
+    name = parts[0][:80]
+    try:
+        duration = int(parts[1].translate(DIGITS))
+        price = int(parts[2].translate(DIGITS).replace(",", "").replace("_", ""))
+        if duration <= 0 or price < 0:
+            raise ValueError
+    except ValueError:
+        await msg.reply_text("مدت و قیمت باید عدد مثبت باشند.")
+        return
+    await ctx.bot_data["pool"].execute(
+        "INSERT INTO nobtik_services (chat_id, name, duration_min, price) VALUES ($1,$2,$3,$4)",
+        chat.id, name, duration, price,
+    )
+    await msg.reply_text(f"✅ خدمت «{name}» ({duration} دقیقه - {price:,} تومان) اضافه شد.")
+
+
+@group_admin
+@premium_only
+async def cmd_services(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    rows = await ctx.bot_data["pool"].fetch(
+        "SELECT id, name, duration_min, price FROM nobtik_services WHERE chat_id=$1 AND is_active=TRUE ORDER BY id",
+        update.effective_chat.id,
+    )
+    if not rows:
+        await update.effective_message.reply_text("هنوز خدمتی ثبت نشده است. با /addservice اضافه کنید.")
+        return
+    lines = ["📋 لیست خدمات:"]
+    for r in rows:
+        lines.append(f"#{r['id']} | {r['name']} | {r['duration_min']} دقیقه | {r['price']:,} تومان")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+@group_admin
+@premium_only
+async def cmd_delservice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    try:
+        sid = int(ctx.args[0].translate(DIGITS))
+    except (IndexError, ValueError):
+        await msg.reply_text("مثال: /delservice 3")
+        return
+    res = await ctx.bot_data["pool"].execute(
+        "DELETE FROM nobtik_services WHERE id=$1 AND chat_id=$2", sid, chat.id
+    )
+    if res.endswith("0"):
+        await msg.reply_text("خدمت موردنظر پیدا نشد.")
+    else:
+        await msg.reply_text(f"✅ خدمت #{sid} حذف شد.")
+
+
+@group_admin
+@premium_only
+async def cmd_today(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await nobtik_list_day(update, ctx, 0)
+
+
+@group_admin
+@premium_only
+async def cmd_tomorrow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await nobtik_list_day(update, ctx, 1)
+
+
+async def nobtik_list_day(update: Update, ctx: ContextTypes.DEFAULT_TYPE, offset: int):
+    chat = update.effective_chat
+    now = datetime.now(TZ)
+    start = (now + timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+    rows = await ctx.bot_data["pool"].fetch(
+        """
+        SELECT a.id, a.start_at, a.customer_name, s.name AS service_name
+        FROM nobtik_appointments a
+        JOIN nobtik_services s ON s.id = a.service_id
+        WHERE a.chat_id=$1 AND a.status='confirmed' AND a.start_at >= $2 AND a.start_at < $3
+        ORDER BY a.start_at
+        """,
+        chat.id, start, end,
+    )
+    title = "امروز" if offset == 0 else "فردا"
+    if not rows:
+        await update.effective_message.reply_text(f"📅 هیچ نوبت تاییدشده‌ای برای {title} نیست.")
+        return
+    lines = [f"📅 نوبت‌های {title}:"]
+    for r in rows:
+        lt = r["start_at"].astimezone(TZ)
+        lines.append(f"#{r['id']} | {lt:%H:%M} | {r['customer_name']} | {r['service_name']}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def cmd_addsms(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not OWNER_ID or not user or user.id != OWNER_ID:
+        return
+    try:
+        chat_id = int(ctx.args[0])
+        count = int(ctx.args[1])
+    except (IndexError, ValueError):
+        await msg.reply_text("مثال: /addsms -1001234567890 200")
+        return
+    await ctx.bot_data["pool"].execute(
+        """
+        INSERT INTO nobtik_settings (chat_id, slug, sms_credit)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (chat_id) DO UPDATE SET sms_credit = nobtik_settings.sms_credit + $3
+        """,
+        chat_id, f"chat{abs(chat_id)}", count,
+    )
+    await msg.reply_text(f"✅ {count} پیامک به اعتبار گروه {chat_id} اضافه شد.")
+
+
+async def on_nobtik_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    chat = q.message.chat
+    if not await user_is_admin(chat, q.from_user.id):
+        await q.answer("فقط ادمین‌ها می‌توانند.", show_alert=True)
+        return
+    parts = q.data.split(":")
+    try:
+        action, appt_id = parts[1], int(parts[2])
+    except (IndexError, ValueError):
+        await q.answer("داده نامعتبر.", show_alert=True)
+        return
+    status = "confirmed" if action == "confirm" else "canceled"
+    await ctx.bot_data["pool"].execute(
+        "UPDATE nobtik_appointments SET status=$1 WHERE id=$2 AND chat_id=$3",
+        status, appt_id, chat.id,
+    )
+    await q.edit_message_reply_markup(reply_markup=None)
+    label = "✅ تایید شد" if action == "confirm" else "❌ لغو شد"
+    await q.answer(label)
+    await q.message.reply_text(f"نوبت #{appt_id} {label}.")
+
+
 # ───────────────────────── اجرا ─────────────────────────
 def main():
     app = (
@@ -1239,11 +1761,17 @@ def main():
         ("mute", cmd_mute), ("unmute", cmd_unmute), ("del", cmd_del),
         ("pin", cmd_pin), ("unpin", cmd_unpin), ("addword", cmd_addword),
         ("delword", cmd_delword), ("words", cmd_words),
+        # Nobtik
+        ("nobtik", cmd_nobtik), ("nobtik_link", cmd_nobtik_link),
+        ("addservice", cmd_addservice), ("services", cmd_services),
+        ("delservice", cmd_delservice), ("today", cmd_today),
+        ("tomorrow", cmd_tomorrow), ("addsms", cmd_addsms),
     ]
     for name, fn in commands:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_menu, pattern=r"^m:"))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^[tw]:"))
+    app.add_handler(CallbackQueryHandler(on_nobtik_cb, pattern=r"^nb:"))
     app.add_handler(CallbackQueryHandler(on_payment_cb, pattern=r"^(ap|rj):"))
     app.add_handler(ChatMemberHandler(on_added, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(
