@@ -23,7 +23,6 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 import asyncpg
-from aiohttp import web as aio_web
 from telegram import (
     BotCommand,
     ChatPermissions,
@@ -43,6 +42,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from nobtik_web import start_nobtik_web
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
@@ -62,7 +62,10 @@ USD_INFO = os.environ.get("USD_PAYMENT_INFO", "").strip()
 
 # --- Nobtik config ---
 NOBTIK_PORT = int(os.environ.get("NOBTIK_PORT", "8080") or 8080)
-NOBTIK_BASE_URL = os.environ.get("NOBTIK_BASE_URL", f"http://127.0.0.1:{NOBTIK_PORT}").rstrip("/")
+NOBTIK_BASE_URL = os.environ.get(
+    "NOBTIK_BASE_URL",
+    os.environ.get("RENDER_EXTERNAL_URL", f"http://127.0.0.1:{NOBTIK_PORT}"),
+).rstrip("/")
 KAVENEGAR_API_KEY = os.environ.get("KAVENEGAR_API_KEY", "").strip()
 KAVENEGAR_SENDER = os.environ.get("KAVENEGAR_SENDER", "").strip()
 
@@ -200,14 +203,14 @@ async def init_db(app: Application):
             reminder_2h_sent BOOLEAN NOT NULL DEFAULT FALSE,
             created_at TIMESTAMPTZ DEFAULT NOW()
         );
+        ALTER TABLE nobtik_appointments
+            ADD COLUMN IF NOT EXISTS customer_tg_id BIGINT;
         """
     )
     app.bot_data["pool"] = pool
     app.bot_data["cache"] = {}
-    app.bot_data["nobtik_web"] = None
-
     # راه‌اندازی وب‌سرور نوبتیک
-    await start_nobtik_web(app)
+    await start_nobtik_web(app, TZ)
 
     await app.bot.set_my_commands(
         [
@@ -254,7 +257,7 @@ async def init_db(app: Application):
 
 
 async def close_db(app: Application):
-    web_runner = app.bot_data.get("nobtik_web")
+    web_runner = app.bot_data.get("web_runner") or app.bot_data.get("nobtik_web")
     if web_runner:
         await web_runner.cleanup()
     await app.bot_data["pool"].close()
@@ -1278,216 +1281,6 @@ async def on_added(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("unhandled error", exc_info=ctx.error)
-
-
-# ═══════════════════════════════════════════════════════════
-#                     ماژول نوبتیک (Nobtik)
-# ═══════════════════════════════════════════════════════════
-
-def nobtik_slots(booked: set, base_date: datetime) -> list:
-    """تولید اسلات‌های ۳۰ دقیقه‌ای بین ۰۹:۰۰ تا ۱۸:۰۰ برای یک روز."""
-    out = []
-    cur = base_date.replace(hour=9, minute=0, second=0, microsecond=0)
-    end = base_date.replace(hour=18, minute=0, second=0, microsecond=0)
-    while cur < end:
-        if cur not in booked:
-            out.append(cur.strftime("%Y-%m-%d %H:%M"))
-        cur += timedelta(minutes=30)
-    return out
-
-
-def nobtik_booking_html(slug: str, services: list, slots: list) -> str:
-    opts = "".join(
-        f'<option value="{s["id"]}">{html.escape(s["name"])} ({s["duration_min"]} دقیقه'
-        + (f' - {s["price"]:,} تومان)' if s["price"] else ")")
-        + "</option>"
-        for s in services
-    )
-    slot_opts = "".join(f'<option value="{x}">{x}</option>' for x in slots)
-    return f"""<!DOCTYPE html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>رزرو نوبت</title>
-<script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-gray-950 text-white min-h-screen flex items-center justify-center p-4">
-  <div class="w-full max-w-md bg-gray-900 border border-yellow-600/40 rounded-2xl p-6 shadow-xl">
-    <h1 class="text-2xl font-bold text-yellow-400 text-center mb-1">نوبتیک</h1>
-    <p class="text-center text-gray-400 mb-6">رزرو آنلاین نوبت</p>
-    <form method="POST" action="/b/{slug}/book" class="space-y-4">
-      <div>
-        <label class="block text-sm mb-1">خدمت</label>
-        <select name="service_id" required class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700">{opts}</select>
-      </div>
-      <div>
-        <label class="block text-sm mb-1">زمان</label>
-        <select name="start_at" required class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700">{slot_opts}</select>
-      </div>
-      <div>
-        <label class="block text-sm mb-1">نام و نام خانوادگی</label>
-        <input name="name" required class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700" placeholder="مثلاً سارا احمدی">
-      </div>
-      <div>
-        <label class="block text-sm mb-1">شماره موبایل</label>
-        <input name="phone" required pattern="09[0-9]{{9}}" class="w-full p-3 rounded-xl bg-gray-800 border border-gray-700" placeholder="09123456789">
-      </div>
-      <button type="submit" class="w-full py-3 rounded-xl bg-yellow-500 hover:bg-yellow-400 text-black font-bold">ثبت نوبت</button>
-    </form>
-  </div>
-</body>
-</html>"""
-
-
-def nobtik_result_html(ok: bool, msg: str) -> str:
-    color = "text-green-400" if ok else "text-red-400"
-    return f"""<!DOCTYPE html>
-<html lang="fa" dir="rtl">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>نتیجه</title><script src="https://cdn.tailwindcss.com"></script></head>
-<body class="bg-gray-950 text-white min-h-screen flex items-center justify-center p-6">
-  <div class="max-w-md text-center bg-gray-900 p-6 rounded-2xl border border-yellow-600/30">
-    <h2 class="text-xl font-bold {color} mb-3">{html.escape(msg)}</h2>
-    <p class="text-gray-400 text-sm">می‌توانید این صفحه را ببندید.</p>
-  </div>
-</body>
-</html>"""
-
-
-async def nobtik_handle_page(request: aio_web.Request):
-    slug = request.match_info["slug"]
-    pool = request.app["pool"]
-    row = await pool.fetchrow("SELECT chat_id FROM nobtik_settings WHERE slug=$1", slug)
-    if not row:
-        return aio_web.Response(text="لینک رزرو معتبر نیست.", status=404)
-    chat_id = row["chat_id"]
-    services = await pool.fetch(
-        "SELECT id, name, duration_min, price FROM nobtik_services WHERE chat_id=$1 AND is_active=TRUE ORDER BY id",
-        chat_id,
-    )
-    if not services:
-        return aio_web.Response(text="هنوز خدمتی برای این کسب‌وکار ثبت نشده است.", status=404)
-
-    # اسلات‌های فردا
-    tomorrow = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    end_day = tomorrow + timedelta(days=1)
-    booked_rows = await pool.fetch(
-        "SELECT start_at FROM nobtik_appointments WHERE chat_id=$1 AND status IN ('pending','confirmed') "
-        "AND start_at >= $2 AND start_at < $3",
-        chat_id, tomorrow, end_day,
-    )
-    booked = {r["start_at"].astimezone(TZ).replace(second=0, microsecond=0) for r in booked_rows}
-    slots = nobtik_slots(booked, tomorrow)
-    if not slots:
-        slots = nobtik_slots(set(), tomorrow + timedelta(days=1))
-
-    return aio_web.Response(
-        text=nobtik_booking_html(slug, [dict(s) for s in services], slots),
-        content_type="text/html",
-    )
-
-
-async def nobtik_handle_book(request: aio_web.Request):
-    slug = request.match_info["slug"]
-    pool = request.app["pool"]
-    bot = request.app["bot"]
-    row = await pool.fetchrow(
-        "SELECT chat_id, sms_credit FROM nobtik_settings WHERE slug=$1", slug
-    )
-    if not row:
-        return aio_web.Response(text="لینک معتبر نیست.", status=404)
-    chat_id = row["chat_id"]
-
-    if not await is_premium_pool(pool, chat_id):
-        return aio_web.Response(text="اشتراک این کسب‌وکار فعال نیست.", status=403)
-
-    data = await request.post()
-    try:
-        service_id = int(data["service_id"])
-        name = str(data["name"]).strip()[:80]
-        phone = str(data["phone"]).strip()
-        start_str = str(data["start_at"]).strip()
-    except (KeyError, ValueError):
-        return aio_web.Response(text="داده‌های فرم نامعتبر است.", status=400)
-
-    if not re.fullmatch(r"09\d{9}", phone) or not name:
-        return aio_web.Response(
-            text=nobtik_result_html(False, "شماره موبایل یا نام نامعتبر است."),
-            content_type="text/html",
-        )
-
-    try:
-        start_at = datetime.strptime(start_str, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-    except ValueError:
-        return aio_web.Response(text="زمان نامعتبر است.", status=400)
-
-    svc = await pool.fetchrow(
-        "SELECT id, name, duration_min, price FROM nobtik_services WHERE id=$1 AND chat_id=$2 AND is_active=TRUE",
-        service_id, chat_id,
-    )
-    if not svc:
-        return aio_web.Response(text="خدمت انتخاب‌شده معتبر نیست.", status=400)
-
-    # جلوگیری از رزرو تکراری
-    conflict = await pool.fetchval(
-        "SELECT 1 FROM nobtik_appointments WHERE chat_id=$1 AND start_at=$2 AND status IN ('pending','confirmed')",
-        chat_id, start_at,
-    )
-    if conflict:
-        return aio_web.Response(
-            text=nobtik_result_html(False, "این زمان قبلاً رزرو شده است. زمان دیگری انتخاب کنید."),
-            content_type="text/html",
-        )
-
-    appt_id = await pool.fetchval(
-        """
-        INSERT INTO nobtik_appointments (chat_id, service_id, customer_name, customer_phone, start_at)
-        VALUES ($1, $2, $3, $4, $5) RETURNING id
-        """,
-        chat_id, service_id, name, phone, start_at,
-    )
-
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✅ تایید", callback_data=f"nb:confirm:{appt_id}"),
-                InlineKeyboardButton("❌ لغو", callback_data=f"nb:cancel:{appt_id}"),
-            ]
-        ]
-    )
-    text = (
-        "🔔 <b>نوبت جدید در نوبتیک</b>\n\n"
-        f"👤 مشتری: {html.escape(name)}\n"
-        f"📞 موبایل: <code>{html.escape(phone)}</code>\n"
-        f"💅 خدمت: {html.escape(svc['name'])} ({svc['duration_min']} دقیقه)\n"
-        f"🕒 زمان: {start_at:%Y-%m-%d %H:%M}\n"
-        f"🆔 کد نوبت: #{appt_id}"
-    )
-    try:
-        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
-    except TelegramError as e:
-        log.warning("nobtik notify failed in %s: %s", chat_id, e)
-
-    return aio_web.Response(
-        text=nobtik_result_html(True, f"نوبت شما ثبت شد و در انتظار تایید است. کد پیگیری: #{appt_id}"),
-        content_type="text/html",
-    )
-
-
-async def start_nobtik_web(app: Application):
-    web_app = aio_web.Application()
-    web_app["pool"] = app.bot_data["pool"]
-    web_app["bot"] = app.bot
-    web_app.router.add_get("/b/{slug}", nobtik_handle_page)
-    web_app.router.add_post("/b/{slug}/book", nobtik_handle_book)
-
-    runner = aio_web.AppRunner(web_app)
-    await runner.setup()
-    site = aio_web.TCPSite(runner, "0.0.0.0", NOBTIK_PORT)
-    await site.start()
-    app.bot_data["nobtik_web"] = runner
-    log.info("Nobtik web server started on port %s", NOBTIK_PORT)
 
 
 def send_kavenegar_sms(phone: str, message: str) -> bool:
