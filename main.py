@@ -69,6 +69,13 @@ NOBTIK_BASE_URL = os.environ.get(
 KAVENEGAR_API_KEY = os.environ.get("KAVENEGAR_API_KEY", "").strip()
 KAVENEGAR_SENDER = os.environ.get("KAVENEGAR_SENDER", "").strip()
 
+
+def nobtik_deep_link(username: str | None, slug: str) -> str:
+    if not username:
+        raise ValueError("Telegram bot username is unavailable")
+    return f"https://t.me/{username}?start=nobtik_{slug}"
+
+
 WALLETS = [
     (label, os.environ[key].strip())
     for label, key in (
@@ -675,6 +682,35 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         arg = ctx.args[0]
         if arg == "support":
             await begin_support(update, ctx)
+            return
+        if arg.startswith("nobtik_"):
+            slug = arg.removeprefix("nobtik_")
+            if not re.fullmatch(r"[a-z0-9_-]{2,}", slug):
+                await msg.reply_text("لینک رزرو معتبر نیست.")
+                return
+            exists = await ctx.bot_data["pool"].fetchval(
+                "SELECT 1 FROM nobtik_settings WHERE slug=$1", slug
+            )
+            if not exists:
+                await msg.reply_text("لینک رزرو معتبر نیست.")
+                return
+            if not NOBTIK_BASE_URL:
+                await msg.reply_text("⚠️ دامنه رزرو تنظیم نشده است.")
+                return
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "📅 باز کردن صفحه رزرو",
+                            url=f"{NOBTIK_BASE_URL}/b/{slug}",
+                        )
+                    ]
+                ]
+            )
+            await msg.reply_text(
+                "برای رزرو نوبت از دکمه زیر استفاده کنید:",
+                reply_markup=keyboard,
+            )
             return
         m = re.fullmatch(r"buy_(-?\d+)_(\d+)", arg)
         if m:
@@ -1373,10 +1409,17 @@ async def cmd_nobtik(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         """,
         chat.id, slug,
     )
-    link = f"{NOBTIK_BASE_URL}/b/{slug}"
+    tg_link = nobtik_deep_link(ctx.bot.username, slug)
+    web_link = (
+        f"{NOBTIK_BASE_URL}/b/{slug}"
+        if NOBTIK_BASE_URL
+        else "⚠️ دامنه تنظیم نشده"
+    )
     await msg.reply_text(
-        f"✅ نوبتیک برای این گروه فعال شد.\nلینک رزرو مشتری:\n{link}\n\n"
-        "برای افزودن خدمت: /addservice نام | دقیقه | قیمت"
+        f"✅ نوبتیک فعال شد.\n\n"
+        f"🔗 لینک وب‌اپ (برای بیو اینستاگرام/مرورگر):\n{web_link}\n\n"
+        f"🔗 لینک تلگرامی (مستقیم داخل تلگرام):\n{tg_link}\n\n"
+        "افزودن خدمت: /addservice نام | دقیقه | قیمت"
     )
 
 
