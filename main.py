@@ -257,9 +257,9 @@ async def init_db(app: Application):
 
 
 async def close_db(app: Application):
-    web_runner = app.bot_data.get("web_runner") or app.bot_data.get("nobtik_web")
-    if web_runner:
-        await web_runner.cleanup()
+    runner = app.bot_data.get("web_runner")
+    if runner:
+        await runner.cleanup()
     await app.bot_data["pool"].close()
 
 
