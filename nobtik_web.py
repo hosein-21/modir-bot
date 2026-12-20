@@ -305,7 +305,7 @@ def make_web_app():
 
 
 async def start_nobtik_web(app, tz):
-    port = int(os.environ.get("PORT", "8080"))
+    port = int(os.environ.get("PORT", os.environ.get("NOBTIK_PORT", "8080")))
     webapp = make_web_app()
     webapp["pool"] = app.bot_data["pool"]
     webapp["bot"] = app.bot
