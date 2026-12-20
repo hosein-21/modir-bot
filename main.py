@@ -76,20 +76,25 @@ WALLETS = [
     if os.environ.get(key, "").strip()
 ]
 
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
+
 
 def parse_plans() -> dict:
     out = {}
     for part in os.environ.get("PLANS", "30:5,90:13,365:45").split(","):
         try:
-            d, p = part.split(":")
-            out[int(d)] = p.strip()
-        except ValueError:
+            d, p = part.strip().split(":", 1)
+            d = int(d.strip().translate(DIGITS).replace("_", "").replace(",", ""))
+            p = p.strip().translate(DIGITS).replace("_", "").replace(",", "").replace(" ", "")
+            if d <= 0 or not p:
+                continue
+            out[d] = p
+        except (ValueError, AttributeError):
             continue
     return out
 
 
 PLANS = parse_plans()
-DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
 CARD_NUMBER = os.environ.get("CARD_NUMBER", "").strip()
 CARD_HOLDER = os.environ.get("CARD_HOLDER", "").strip()
 BANK_NAME = os.environ.get("BANK_NAME", "").strip()
@@ -99,9 +104,13 @@ def parse_plans_irr() -> dict:
     out = {}
     for part in os.environ.get("PLANS_IRR", "").split(","):
         try:
-            d, p = part.split(":")
-            out[int(d)] = int(p.strip().translate(DIGITS).replace("_", ""))
-        except ValueError:
+            d, p = part.strip().split(":", 1)
+            d = int(d.strip().translate(DIGITS).replace("_", "").replace(",", ""))
+            p = int(p.strip().translate(DIGITS).replace("_", "").replace(",", "").replace(" ", ""))
+            if d <= 0 or p < 0:
+                continue
+            out[d] = p
+        except (ValueError, AttributeError):
             continue
     return out
 
