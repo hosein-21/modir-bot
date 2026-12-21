@@ -1,49 +1,54 @@
--- Schema of the modir-bot Postgres database; mirrors init_db() in main.py.
--- Documentation only: the bot creates these tables itself at startup.
-
-CREATE TABLE IF NOT EXISTS modir_chats (
-    chat_id BIGINT PRIMARY KEY,
-    data JSONB NOT NULL DEFAULT '{}'::jsonb
+-- کسب‌وکارهای مشتری
+CREATE TABLE businesses (
+ id SERIAL PRIMARY KEY,
+ name TEXT NOT NULL,
+ type TEXT,
+ timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-
-CREATE TABLE IF NOT EXISTS modir_warns (
-    chat_id BIGINT,
-    user_id BIGINT,
-    n INT NOT NULL DEFAULT 0,
-    PRIMARY KEY (chat_id, user_id)
+-- اشتراک هر کسب‌وکار
+CREATE TABLE subscriptions (
+ id SERIAL PRIMARY KEY,
+ business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+ plan TEXT NOT NULL CHECK (plan IN ('entry', 'pro', 'enterprise')),
+ status TEXT NOT NULL DEFAULT 'trial'
+ CHECK (status IN ('trial', 'active', 'expired', 'cancelled')),
+ starts_at TIMESTAMPTZ NOT NULL,
+ ends_at TIMESTAMPTZ NOT NULL,
+ CHECK (ends_at > starts_at)
 );
-
-CREATE TABLE IF NOT EXISTS modir_tickets (
-    owner_msg_id BIGINT PRIMARY KEY,
-    user_id BIGINT NOT NULL
+CREATE INDEX idx_subscriptions_business_ends
+ ON subscriptions (business_id, ends_at DESC);
+-- مدیران هر کسب‌وکار
+CREATE TABLE admins (
+ id SERIAL PRIMARY KEY,
+ business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+ telegram_id BIGINT NOT NULL,
+ UNIQUE (business_id, telegram_id)
 );
-
-CREATE TABLE IF NOT EXISTS nobtik_settings (
-    chat_id BIGINT PRIMARY KEY,
-    slug TEXT UNIQUE NOT NULL,
-    sms_credit INT NOT NULL DEFAULT 50,
-    created_at TIMESTAMPTZ DEFAULT NOW()
+-- خدمات هر کسب‌وکار
+CREATE TABLE services (
+ id SERIAL PRIMARY KEY,
+ business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+ name TEXT NOT NULL,
+ duration_min INTEGER NOT NULL CHECK (duration_min > 0),
+ price INTEGER,
+ is_active BOOLEAN NOT NULL DEFAULT TRUE
 );
-
-CREATE TABLE IF NOT EXISTS nobtik_services (
-    id SERIAL PRIMARY KEY,
-    chat_id BIGINT NOT NULL,
-    name TEXT NOT NULL,
-    duration_min INT NOT NULL DEFAULT 30,
-    price INT NOT NULL DEFAULT 0,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE
+-- نوبت‌ها
+CREATE TABLE appointments (
+ id SERIAL PRIMARY KEY,
+ business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+ service_id INTEGER NOT NULL REFERENCES services(id),
+ customer_name TEXT NOT NULL,
+ customer_phone TEXT NOT NULL,
+ customer_telegram_id BIGINT,
+ start_at TIMESTAMPTZ NOT NULL,
+ end_at TIMESTAMPTZ NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending'
+ CHECK (status IN ('pending', 'confirmed', 'cancelled')),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ CHECK (end_at > start_at)
 );
-
-CREATE TABLE IF NOT EXISTS nobtik_appointments (
-    id SERIAL PRIMARY KEY,
-    chat_id BIGINT NOT NULL,
-    service_id INT REFERENCES nobtik_services(id) ON DELETE CASCADE,
-    customer_name TEXT NOT NULL,
-    customer_phone TEXT NOT NULL,
-    start_at TIMESTAMPTZ NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    reminder_24h_sent BOOLEAN NOT NULL DEFAULT FALSE,
-    reminder_2h_sent BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    customer_tg_id BIGINT
-);
+CREATE INDEX idx_appointments_business_time
+ ON appointments (business_id, start_at);
