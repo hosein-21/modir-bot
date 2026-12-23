@@ -4,9 +4,9 @@ python-telegram-bot v21+ و PostgreSQL (asyncpg)
 
 الزامی: BOT_TOKEN ، DATABASE_URL ، OWNER_ID
 تماس:   CONTACT_PHONE ، CONTACT_NAME ، SUPPORT_URL
-پرداخت: PLANS (روز:تومان، مثلاً 30:250000,90:650000,365:2200000)
+پرداخت: PLANS (روز:تومان، مثلاً 30:150000,90:420000,365:1400000)
         CARD_NUMBER ، CARD_HOLDER ، BANK_NAME
-سایر:   TRIAL_DAYS ، TZ_NAME
+سایر:   TRIAL_DAYS ، TZ_NAME ، CHANNEL_ID (مثلاً @akhbarmodir)
 """
 import asyncio
 import html
@@ -17,6 +17,7 @@ import re
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from datetime import time as dtime
 from functools import wraps
 from zoneinfo import ZoneInfo
 
@@ -57,12 +58,13 @@ CONTACT_PHONE = os.environ.get("CONTACT_PHONE", "").strip()
 CONTACT_NAME = os.environ.get("CONTACT_NAME", "پشتیبانی مدیر")
 SUPPORT_URL = os.environ.get("SUPPORT_URL", "").strip()
 CHANNEL_URL = "https://t.me/akhbarmodir"
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
 
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
 
 
 def parse_plans() -> dict:
-    """PLANS=روز:تومان,...  مثلاً 30:250000,90:650000,365:2200000"""
+    """PLANS=روز:تومان,...  مثلاً 30:150000,90:420000,365:1400000"""
     out = {}
     for part in os.environ.get("PLANS", "").split(","):
         try:
@@ -124,6 +126,15 @@ FLOOD_MUTE_MIN = 5  # مدت سکوت
 flood = defaultdict(deque)
 _admin_cache: dict = {}  # (chat_id, user_id) -> (زمان، ادمین بودن)
 
+DAILY_TIPS = [
+    "🛡 ربات مدیر قفل لینک را به‌صورت رایگان دارد؛ کافی است ربات را ادمین گروه کنید.",
+    "🔒 با /lockschedule 23:00 07:00 می‌توانید گروه را هر شب قفل و صبح باز کنید.",
+    "⚠️ با /warn روی پیام کاربر، اخطار ثبت می‌شود و بعد از حد مشخص، کاربر بن می‌شود.",
+    "⚡ ضد اسپم، کاربران پرفلود را به‌طور خودکار موقت بی‌صدا می‌کند.",
+    "📜 با /setrules قوانین گروه را بنویسید تا اعضا با /rules آن را ببینند.",
+    "🎁 هر گروه ۳ روز اول همه‌ی امکانات را رایگان دارد. برای شروع ربات را به گروه اضافه کنید.",
+]
+
 
 # ───────────────────────── دیتابیس ─────────────────────────
 async def init_db(app: Application):
@@ -179,6 +190,11 @@ async def init_db(app: Application):
     if app.job_queue:
         app.job_queue.run_repeating(expiry_job, interval=6 * 3600, first=60)
         app.job_queue.run_repeating(lock_job, interval=60, first=20)
+        if CHANNEL_ID:
+            app.job_queue.run_daily(
+                daily_channel_post,
+                time=dtime(hour=10, minute=0, tzinfo=TZ),
+            )
     else:
         log.warning("job-queue نصب نیست؛ قفل زمان‌دار و یادآوری اشتراک کار نمی‌کند.")
 
@@ -248,66 +264,4 @@ def premium_until(s: dict):
     if s.get("paid_until"):
         ends.append(datetime.fromisoformat(s["paid_until"]))
     if s.get("trial_start"):
-        ends.append(datetime.fromisoformat(s["trial_start"]) + timedelta(days=TRIAL_DAYS))
-    return max(ends) if ends else None
-
-
-async def is_premium(ctx, chat_id: int) -> bool:
-    s = await ensure_trial(ctx, chat_id)
-    until = premium_until(s)
-    return bool(until and until > now_utc())
-
-
-async def activate(ctx, chat_id: int, days: int) -> datetime:
-    s = await get_settings(ctx, chat_id)
-    base = now_utc()
-    if s.get("paid_until"):
-        base = max(base, datetime.fromisoformat(s["paid_until"]))
-    until = base + timedelta(days=days)
-    s["paid_until"] = until.isoformat()
-    s["reminded"] = None
-    await save_settings(ctx, chat_id, s)
-    return until
-
-
-def lock_text() -> str:
-    return (
-        "🔒 این قابلیت مخصوص اشتراک است و اشتراک یا دوره‌ی آزمایشی این گروه تمام شده است.\n"
-        "برای خرید یا تمدید: /buy (ادمین‌ها) ، برای تماس با سازنده: /support"
-    )
-
-
-def premium_only(fn):
-    """قابلیت ویژه: فقط وقتی دوره‌ی آزمایشی یا اشتراک فعال است."""
-
-    @wraps(fn)
-    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        if not await is_premium(ctx, update.effective_chat.id):
-            await update.effective_message.reply_text(lock_text())
-            return
-        await fn(update, ctx)
-
-    return wrapper
-
-
-async def expiry_job(ctx: ContextTypes.DEFAULT_TYPE):
-    """یادآوری ۲۴ ساعت قبل از پایان اشتراک + پاکسازی حافظه‌ی ضد اسپم."""
-    now = now_utc()
-    rows = await ctx.bot_data["pool"].fetch("SELECT chat_id, data FROM modir_chats")
-    for r in rows:
-        try:
-            s = {**DEFAULTS, **json.loads(r["data"])}
-            until = premium_until(s)
-            if not until or not (now < until <= now + timedelta(hours=24)):
-                continue
-            if s.get("reminded") == until.isoformat():
-                continue
-            s = await get_settings(ctx, r["chat_id"])
-            s["reminded"] = until.isoformat()
-            await save_settings(ctx, r["chat_id"], s)
-            await ctx.bot.send_message(
-                r["chat_id"],
-                "⏳ اشتراک یا دوره‌ی آزمایشی این گروه کمتر از ۲۴ ساعت دیگر تمام می‌شود.\n"
-                "وضعیت: /status ، تمدید: /buy",
-            )
-        except Exception as e:
+        ends.append(datetime.from
