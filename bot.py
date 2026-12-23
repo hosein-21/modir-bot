@@ -4,8 +4,7 @@ python-telegram-bot v21+ و PostgreSQL (asyncpg)
 
 الزامی: BOT_TOKEN ، DATABASE_URL ، OWNER_ID
 تماس:   CONTACT_PHONE ، CONTACT_NAME ، SUPPORT_URL
-پرداخت: PLANS ، WALLET_USDT_TRC20 ، WALLET_TON ، WALLET_BTC ، USD_PAYMENT_INFO
-ریالی:  USD_RATE (تومان به ازای هر دلار) ، PLANS_IRR (اختیاری، روز:تومان) ،
+پرداخت: PLANS (روز:تومان، مثلاً 30:250000,90:650000,365:2200000)
         CARD_NUMBER ، CARD_HOLDER ، BANK_NAME
 سایر:   TRIAL_DAYS ، TZ_NAME
 """
@@ -55,46 +54,14 @@ TZ = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Tehran"))
 CONTACT_PHONE = os.environ.get("CONTACT_PHONE", "").strip()
 CONTACT_NAME = os.environ.get("CONTACT_NAME", "پشتیبانی مدیر")
 SUPPORT_URL = os.environ.get("SUPPORT_URL", "").strip()
-USD_INFO = os.environ.get("USD_PAYMENT_INFO", "").strip()
-WALLETS = [
-    (label, os.environ[key].strip())
-    for label, key in (
-        ("USDT (شبکه‌ی TRC20)", "WALLET_USDT_TRC20"),
-        ("TON", "WALLET_TON"),
-        ("Bitcoin", "WALLET_BTC"),
-    )
-    if os.environ.get(key, "").strip()
-]
 
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123456789" * 2)
 
 
 def parse_plans() -> dict:
-    """PLANS=روز:دلار,روز:دلار  مثلاً 30:5,90:13,365:45"""
+    """PLANS=روز:تومان,...  مثلاً 30:250000,90:650000,365:2200000"""
     out = {}
-    for part in os.environ.get("PLANS", "30:5,90:13,365:45").split(","):
-        try:
-            d, p = part.strip().split(":", 1)
-            d = int(d.strip().translate(DIGITS).replace("_", "").replace(",", ""))
-            p = p.strip().translate(DIGITS).replace("_", "").replace(",", "").replace(" ", "")
-            if d <= 0 or not p:
-                continue
-            out[d] = p
-        except (ValueError, AttributeError):
-            continue
-    return out
-
-
-PLANS = parse_plans()
-CARD_NUMBER = os.environ.get("CARD_NUMBER", "").strip()
-CARD_HOLDER = os.environ.get("CARD_HOLDER", "").strip()
-BANK_NAME = os.environ.get("BANK_NAME", "").strip()
-
-
-def parse_plans_irr() -> dict:
-    """PLANS_IRR=روز:تومان,...  مثلاً 30:250000,90:650000,365:2200000"""
-    out = {}
-    for part in os.environ.get("PLANS_IRR", "").split(","):
+    for part in os.environ.get("PLANS", "").split(","):
         try:
             d, p = part.strip().split(":", 1)
             d = int(d.strip().translate(DIGITS).replace("_", "").replace(",", ""))
@@ -107,26 +74,10 @@ def parse_plans_irr() -> dict:
     return out
 
 
-PLANS_IRR = parse_plans_irr()
-
-# نرخ دلار به تومان؛ اگر PLANS_IRR برای یک پلن تنظیم نشده باشد، از این نرخ حساب می‌شود
-try:
-    USD_RATE = int(os.environ.get("USD_RATE", "0").strip().translate(DIGITS).replace(",", "") or 0)
-except ValueError:
-    USD_RATE = 0
-
-
-def irr_price(days: int):
-    """مبلغ پلن به تومان: اول PLANS_IRR، بعد دلار × USD_RATE؛ در غیر این صورت None."""
-    if days in PLANS_IRR:
-        return PLANS_IRR[days]
-    if USD_RATE:
-        try:
-            return int(round(float(PLANS[days]) * USD_RATE, -3))
-        except (ValueError, KeyError):
-            return None
-    return None
-
+PLANS = parse_plans()
+CARD_NUMBER = os.environ.get("CARD_NUMBER", "").strip()
+CARD_HOLDER = os.environ.get("CARD_HOLDER", "").strip()
+BANK_NAME = os.environ.get("BANK_NAME", "").strip()
 
 DEFAULTS = {
     "lock_links": True,
@@ -593,41 +544,27 @@ async def begin_support(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
-def invoice_text(chat_id: int, days: int, method: str = "") -> str:
-    """method: 'irr' (فقط تومان/کارت)، 'usd' (فقط دلار/ارز دیجیتال)، یا خالی (هر دو)."""
-    price = irr_price(days)
-    if method == "irr" and not price:
-        method = ""
-    show_irr = method in ("", "irr") and price
-    show_usd = method in ("", "usd")
-    lines = ["💳 صورت‌حساب", f"گروه: {chat_id}", f"مدت: {days} روز", ""]
-
-    if show_irr and CARD_NUMBER:
-        lines.append("💵 پرداخت ریالی (کارت به کارت):")
+def invoice_text(chat_id: int, days: int) -> str:
+    price = PLANS.get(days)
+    lines = ["💳 صورت‌حساب", f"گروه: {chat_id}", f"مدت: {days} روز"]
+    if price is not None:
         lines.append(f"مبلغ: {price:,} تومان")
+    lines.append("")
+
+    if CARD_NUMBER:
+        lines.append("💵 پرداخت کارت به کارت:")
         if BANK_NAME:
             lines.append(f"بانک: {html.escape(BANK_NAME)}")
         lines.append(f"شماره کارت:\n<code>{html.escape(CARD_NUMBER)}</code>")
         if CARD_HOLDER:
             lines.append(f"به نام: {html.escape(CARD_HOLDER)}")
         lines.append("")
-
-    if show_usd and (WALLETS or USD_INFO):
-        lines.append("🪙 پرداخت با ارز دیجیتال:")
-        lines.append(f"مبلغ: {html.escape(PLANS[days])} دلار")
-        if WALLETS:
-            lines.append("(روی آدرس بزنید تا کپی شود)")
-            for label, addr in WALLETS:
-                lines.append(f"{html.escape(label)}:\n<code>{html.escape(addr)}</code>")
-        if USD_INFO:
-            lines.append(html.escape(USD_INFO))
-        lines.append("")
-
-    if not (show_irr and CARD_NUMBER) and not (show_usd and (WALLETS or USD_INFO)):
+    else:
         lines.append("روش پرداخت هنوز تنظیم نشده؛ از /support پیام بدهید.")
         lines.append("")
+
     lines.append(
-        "بعد از پرداخت، عکس رسید یا شناسه‌ی تراکنش (TXID) را همین‌جا بفرستید "
+        "بعد از پرداخت، عکس رسید را همین‌جا بفرستید "
         "تا بررسی و اشتراک فعال شود. برای انصراف: /cancel"
     )
     return "\n".join(lines)
@@ -640,14 +577,14 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if arg == "support":
             await begin_support(update, ctx)
             return
-        m = re.fullmatch(r"buy_(-?\d+)_(\d+)(?:_(irr|usd))?", arg)
+        m = re.fullmatch(r"buy_(-?\d+)_(\d+)", arg)
         if m:
-            cid, days, method = int(m[1]), int(m[2]), m[3] or ""
+            cid, days = int(m[1]), int(m[2])
             if days not in PLANS:
                 await msg.reply_text("این پلن معتبر نیست. دوباره /buy بزنید.")
                 return
-            ctx.user_data["mode"] = {"type": "pay", "chat_id": cid, "days": days, "method": method}
-            await msg.reply_text(invoice_text(cid, days, method), parse_mode=ParseMode.HTML)
+            ctx.user_data["mode"] = {"type": "pay", "chat_id": cid, "days": days}
+            await msg.reply_text(invoice_text(cid, days), parse_mode=ParseMode.HTML)
             return
     await msg.reply_text(START_TEXT, reply_markup=main_menu(ctx.bot.username))
 
@@ -727,15 +664,10 @@ async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     rows = []
     base = f"https://t.me/{ctx.bot.username}?start=buy_{chat.id}_"
-    for d, p in sorted(PLANS.items()):
-        irr = irr_price(d)
-        row = []
-        if irr:
-            row.append(InlineKeyboardButton(f"{d} روزه - {irr:,} تومان", url=f"{base}{d}_irr"))
-        row.append(InlineKeyboardButton(f"{d} روزه - {p} دلار", url=f"{base}{d}_usd"))
-        rows.append(row)
+    for d, price in sorted(PLANS.items()):
+        rows.append([InlineKeyboardButton(f"{d} روزه - {price:,} تومان", url=f"{base}{d}")])
     await update.effective_message.reply_text(
-        "💳 خرید اشتراک\nتومان: پرداخت کارت به کارت | دلار: پرداخت با ارز دیجیتال\nپلن را انتخاب کنید:",
+        "💳 خرید اشتراک (پرداخت کارت به کارت)\nپلن را انتخاب کنید:",
         reply_markup=InlineKeyboardMarkup(rows),
     )
 
@@ -839,14 +771,8 @@ async def on_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("✅ پیام شما برای سازنده ارسال شد. پاسخ را همین‌جا می‌گیرید.")
         elif mode["type"] == "pay":
             cid, days = mode["chat_id"], mode["days"]
-            irr = irr_price(days)
-            usd = PLANS.get(days, "?")
-            if mode.get("method") == "irr" and irr:
-                price_txt = f"{irr:,} تومان (کارت به کارت)"
-            elif mode.get("method") == "usd":
-                price_txt = f"{usd} دلار (ارز دیجیتال)"
-            else:
-                price_txt = f"{irr:,} تومان / {usd} دلار" if irr else f"{usd} دلار"
+            price = PLANS.get(days)
+            price_txt = f"{price:,} تومان (کارت به کارت)" if price is not None else "نامشخص"
             kb = InlineKeyboardMarkup(
                 [
                     [
@@ -1445,86 +1371,4 @@ async def on_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             text, kb = await group_detail(ctx, cid)
             await q.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
             await q.answer("اشتراک پولی قطع شد")
-            return
-
-        elif act == "b":
-            ctx.user_data["mode"] = {"type": "broadcast"}
-            await q.edit_message_text(
-                "📢 پیام همگانی\nمتن (یا عکس) را همین‌جا بفرستید تا برای همه‌ی گروه‌ها ارسال شود.",
-                reply_markup=back_kb("pn:c"),
-            )
-
-        elif act == "c":
-            ctx.user_data.pop("mode", None)
-            ctx.user_data.pop("bc_msg", None)
-            await q.edit_message_text(PANEL_TEXT, reply_markup=panel_kb())
-
-        elif act == "bc":
-            src = ctx.user_data.pop("bc_msg", None)
-            if not src:
-                await q.answer("پیامی ثبت نشده.", show_alert=True)
-                return
-            await q.edit_message_text("⏳ در حال ارسال...")
-            ok = bad = 0
-            for cid, _ in await all_groups(ctx):
-                try:
-                    await ctx.bot.copy_message(cid, src[0], src[1])
-                    ok += 1
-                except TelegramError:
-                    bad += 1
-                await asyncio.sleep(0.1)
-            await q.edit_message_text(
-                f"✅ ارسال شد: {ok}\n❌ ناموفق: {bad}", reply_markup=back_kb()
-            )
-    except TelegramError as e:
-        log.warning("panel error: %s", e)
-    await q.answer()
-
-
-# ───────────────────────── اجرا ─────────────────────────
-def main():
-    app = (
-        Application.builder()
-        .token(os.environ["BOT_TOKEN"])
-        .post_init(init_db)
-        .post_shutdown(close_db)
-        .build()
-    )
-    commands = [
-        ("start", cmd_start), ("help", cmd_help), ("cancel", cmd_cancel),
-        ("rules", cmd_rules), ("support", cmd_support), ("contact", cmd_contact),
-        ("status", cmd_status), ("buy", cmd_buy), ("activate", cmd_activate),
-        ("stats", cmd_stats), ("setrules", cmd_setrules), ("settings", cmd_settings),
-        ("setwelcome", cmd_setwelcome), ("lockschedule", cmd_lockschedule),
-        ("lock", cmd_lock), ("unlock", cmd_unlock), ("warn", cmd_warn),
-        ("unwarn", cmd_unwarn), ("ban", cmd_ban), ("unban", cmd_unban),
-        ("mute", cmd_mute), ("unmute", cmd_unmute), ("del", cmd_del),
-        ("pin", cmd_pin), ("unpin", cmd_unpin), ("addword", cmd_addword),
-        ("delword", cmd_delword), ("words", cmd_words), ("panel", cmd_panel),
-    ]
-    for name, fn in commands:
-        app.add_handler(CommandHandler(name, fn))
-    app.add_handler(CallbackQueryHandler(on_menu, pattern=r"^m:"))
-    app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^[tw]:"))
-    app.add_handler(CallbackQueryHandler(on_payment_cb, pattern=r"^(ap|rj):"))
-    app.add_handler(CallbackQueryHandler(on_panel, pattern=r"^pn:"))
-    app.add_handler(ChatMemberHandler(on_added, ChatMemberHandler.MY_CHAT_MEMBER))
-    app.add_handler(
-        MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private)
-    )
-    app.add_handler(
-        MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS & filters.ChatType.GROUPS, on_new_members)
-    )
-    app.add_handler(
-        MessageHandler(
-            filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
-            moderate,
-        ),
-        group=1,
-    )
-    app.add_error_handler(on_error)
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-
-
-if __name__ == "__main__":
-    main()
+            retur
