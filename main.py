@@ -28,6 +28,8 @@ from telegram import (
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
     ReplyParameters,
     Update,
 )
@@ -59,6 +61,7 @@ CONTACT_PHONE = os.environ.get("CONTACT_PHONE", "").strip()
 CONTACT_NAME = os.environ.get("CONTACT_NAME", "پشتیبانی مدیر")
 SUPPORT_URL = os.environ.get("SUPPORT_URL", "").strip()
 USD_INFO = os.environ.get("USD_PAYMENT_INFO", "").strip()
+CHANNEL_URL = "https://t.me/akhbarmodir"
 
 # --- Nobtik config ---
 NOBTIK_PORT = int(os.environ.get("NOBTIK_PORT", "8080") or 8080)
@@ -607,14 +610,28 @@ def main_menu(username: str) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("➕ اضافه کردن ربات به گروه", url=add_url)],
         [InlineKeyboardButton("📋 لیست دستورات", callback_data="m:help")],
-        [
-            InlineKeyboardButton("💬 تماس با سازنده", callback_data="m:support"),
-            InlineKeyboardButton("📞 شماره تماس", callback_data="m:phone"),
-        ],
+        [InlineKeyboardButton("📢 کانال ربات", url=CHANNEL_URL)],
+        [InlineKeyboardButton("📞 شماره تماس", callback_data="m:phone")],
+        [InlineKeyboardButton("💬 تماس با سازنده", callback_data="m:support")],
     ]
     if SUPPORT_URL:
         rows.append([InlineKeyboardButton("🛟 پشتیبانی در تلگرام", url=SUPPORT_URL)])
     return InlineKeyboardMarkup(rows)
+
+
+def private_keyboard(username: str) -> ReplyKeyboardMarkup:
+    add_url = (
+        f"https://t.me/{username}?startgroup=true"
+        "&admin=delete_messages+restrict_members+pin_messages"
+    )
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton("➕ اضافه کردن ربات به گروه")],
+            [KeyboardButton("📋 لیست دستورات"), KeyboardButton("💬 تماس با سازنده")],
+            [KeyboardButton("📞 شماره تماس"), KeyboardButton("📢 کانال ربات")],
+        ],
+        resize_keyboard=True,
+    )
 
 
 async def send_contact_card(ctx, chat_id: int):
@@ -721,7 +738,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["mode"] = {"type": "pay", "chat_id": cid, "days": days}
             await msg.reply_text(invoice_text(cid, days), parse_mode=ParseMode.HTML)
             return
-    await msg.reply_text(START_TEXT, reply_markup=main_menu(ctx.bot.username))
+    await msg.reply_text(START_TEXT, reply_markup=private_keyboard(ctx.bot.username))
 
 
 async def on_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -881,6 +898,33 @@ async def on_private(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("✅ برای کاربر ارسال شد.")
         except TelegramError:
             await msg.reply_text("ارسال نشد؛ کاربر ربات را بلاک کرده است.")
+        return
+
+    text = (msg.text or "").strip()
+    if text == "📋 لیست دستورات":
+        await msg.reply_text(HELP_TEXT)
+        return
+    if text == "💬 تماس با سازنده":
+        await begin_support(update, ctx)
+        return
+    if text == "📞 شماره تماس":
+        await send_contact_card(ctx, msg.chat_id)
+        return
+    if text == "📢 کانال ربات":
+        await msg.reply_text(f"📢 کانال ربات:\n{CHANNEL_URL}")
+        return
+    if text == "➕ اضافه کردن ربات به گروه":
+        await msg.reply_text(
+            "ربات را به گروه اضافه کنید:",
+            reply_markup=InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton(
+                        "➕ افزودن به گروه",
+                        url=f"https://t.me/{ctx.bot.username}?startgroup=true&admin=delete_messages+restrict_members+pin_messages",
+                    )
+                ]]
+            ),
+        )
         return
 
     mode = ctx.user_data.get("mode")
